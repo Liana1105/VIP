@@ -1,0 +1,414 @@
+# School Cart Booking System (GitHub automated)
+
+This repository contains a **fully automated GitHub-backed booking system** for **16 carts** (labels `1A`–`4D`) with **30-minute slots** from **7:30 AM to 5:30 PM**. The flow uses a static GitHub Pages frontend + GitHub Issues as booking requests + a GitHub Actions workflow that automatically processes requests and updates `data/bookings.json`.
+
+---
+
+## Repo structure (files included below)
+
+```
+/ (root)
+├─ index.html            # Frontend booking UI (static, works on GitHub Pages)
+├─ styles.css            # Simple styles
+├─ scripts/app.js        # Frontend logic (generate slots, open issue link)
+├─ data/bookings.json    # Current confirmed bookings (updated by Actions)
+├─ .github/workflows/process-booking.yml  # Workflow to convert issues -> bookings.json
+├─ .github/workflows/daily-availability.yml # (optional) daily sanity check
+└─ README.md
+```
+
+---
+
+### IMPORTANT NOTES
+
+* **Operating hours**: `07:30` — `17:30`, 30-minute blocks. (User-specified)
+* **Booking rules**: Teachers **can** book multiple carts at the same time, and **can** book consecutive time slots.
+* **Cart ids**: `1A`-`1D`, `2A`-`2D`, `3A`-`3D`, `4A`-`4D` (16 carts)
+
+---
+
+# Files
+
+## `index.html`
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>School Cart Booking</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="container">
+    <h1>Cart Booking — School Year</h1>
+    <section id="controls">
+      <label for="date">Date</label>
+      <input type="date" id="date">
+
+      <label for="cart">Cart</label>
+      <select id="cart"></select>
+
+      <label for="slot">Time slot</label>
+      <select id="slot"></select>
+
+      <label for="name">Teacher name</label>
+      <input id="name" placeholder="Your full name">
+
+      <button id="request">Request booking</button>
+    </section>
+
+    <section id="status"></section>
+
+    <section>
+      <h2>Today's bookings</h2>
+      <div id="bookings"></div>
+    </section>
+
+    <footer>
+      <small>Booking requests create a GitHub Issue. Approved bookings are automatically added to the schedule by GitHub Actions.</small>
+    </footer>
+  </main>
+
+  <script src="/scripts/app.js"></script>
+</body>
+</html>
+```
+
+---
+
+## `styles.css`
+
+```css
+:root{font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial}
+body{margin:0;padding:2rem;background:#f7fbff;color:#111}
+.container{max-width:900px;margin:0 auto}
+#controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0.8rem;margin-bottom:1rem}
+label{font-size:0.85rem}
+input,select,button{padding:0.5rem;border-radius:8px;border:1px solid #ddd}
+button{cursor:pointer}
+#bookings{margin-top:0.5rem}
+.booking{background:#fff;padding:0.6rem;border-radius:8px;margin-bottom:0.4rem;box-shadow:0 1px 2px rgba(0,0,0,0.04)}
+small{color:#666}
+```
+
+---
+
+## `scripts/app.js`
+
+```javascript
+// Booking frontend (static).
+// - reads data/bookings.json to show current bookings
+// - generates 30-min slots between 07:30 and 17:30
+// - when user clicks Request booking, opens a pre-filled GitHub Issue creation URL
+
+const carts = [];
+['1','2','3','4'].forEach(row => {
+  ['A','B','C','D'].forEach(col => carts.push(`${row}${col}`));
+});
+
+const startTime = {h:7, m:30};
+const endTime = {h:17, m:30};
+const slotMinutes = 30;
+
+function pad(n){return String(n).padStart(2,'0')}
+
+function generateSlots(){
+  const slots = [];
+  let hour = startTime.h, min = startTime.m;
+  while(true){
+    const s = `${pad(hour)}:${pad(min)}`;
+    // compute next
+    let nextMin = min + slotMinutes;
+    let nextHour = hour;
+    if(nextMin >= 60){ nextMin -= 60; nextHour += 1; }
+    // stop if we've reached end time as start
+    if(hour > endTime.h || (hour === endTime.h && min > endTime.m)) break;
+    slots.push(s + ' - ' + pad(nextHour) + ':' + pad(nextMin));
+    hour = nextHour; min = nextMin;
+    if(hour > endTime.h || (hour === endTime.h && min > endTime.m)) break;
+  }
+  return slots;
+}
+
+function isoDateLocal(d){ // YYYY-MM-DD
+  const y = d.getFullYear();
+  const m = pad(d.getMonth()+1);
+  const day = pad(d.getDate());
+  return `${y}-${m}-${day}`;
+}
+
+// DOM
+const dateInput = document.getElementById('date');
+const cartSelect = document.getElementById('cart');
+const slotSelect = document.getElementById('slot');
+const nameInput = document.getElementById('name');
+const requestBtn = document.getElementById('request');
+const statusDiv = document.getElementById('status');
+const bookingsDiv = document.getElementById('bookings');
+
+// fill carts and slots
+carts.forEach(c=>{ const o = document.createElement('option'); o.value = c; o.textContent = c; cartSelect.appendChild(o); });
+generateSlots().forEach(s=>{ const o = document.createElement('option'); o.value = s; o.textContent = s; slotSelect.appendChild(o); });
+
+// default date = today
+const today = new Date();
+dateInput.value = isoDateLocal(today);
+
+async function loadBookings(date){
+  bookingsDiv.innerHTML = 'Loading...';
+  try{
+    const res = await fetch('/data/bookings.json', {cache: 'no-store'});
+    if(!res.ok) throw new Error('bookings not found');
+    const all = await res.json();
+    const list = (all[date] || []).slice().sort((a,b)=> a.slot.localeCompare(b.slot));
+    if(list.length === 0) bookingsDiv.innerHTML = '<em>No bookings for this date</em>';
+    else{
+      bookingsDiv.innerHTML = '';
+      list.forEach(b=>{
+        const div = document.createElement('div'); div.className='booking';
+        div.textContent = `${b.slot} • ${b.cart} • ${b.teacher}`;
+        bookingsDiv.appendChild(div);
+      });
+    }
+  }catch(e){
+    bookingsDiv.innerHTML = '<em>Bookings data unavailable</em>';
+  }
+}
+
+// open a prefilled GitHub issue when requesting booking
+requestBtn.addEventListener('click', ()=>{
+  const date = dateInput.value;
+  const cart = cartSelect.value;
+  const slot = slotSelect.value;
+  const teacher = nameInput.value.trim();
+  if(!date || !cart || !slot || !teacher){ statusDiv.textContent = 'Please fill all fields.'; return; }
+
+  // issue title & body
+  const title = `Booking request: ${date} ${slot} — ${cart}`;
+  const body = `**Teacher**: ${teacher}\n**Date**: ${date}\n**Slot**: ${slot}\n**Cart**: ${cart}\n\nAutomatically processed by the booking Actions workflow.`;
+
+  // create issue URL (opens GitHub new issue page with prefilled fields)
+  // Replace OWNER and REPO in README instructions; the frontend will open a link to create the issue.
+  const owner = 'OWNER';
+  const repo = 'REPO';
+  const url = `https://github.com/${owner}/${repo}/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`;
+
+  // open in new window/tab
+  window.open(url, '_blank');
+  statusDiv.textContent = 'Booking request opened in a new tab — submit the issue to request the booking.';
+});
+
+// update bookings when date changes
+dateInput.addEventListener('change', ()=> loadBookings(dateInput.value));
+// initial load
+loadBookings(dateInput.value);
+```
+
+> **Important:** In `scripts/app.js` replace `OWNER` and `REPO` with your GitHub username/org and repository name after you create the repo.
+
+---
+
+## `data/bookings.json` (initial skeleton)
+
+```json
+{
+  "2025-01-01": [],
+  "2025-01-02": []
+}
+```
+
+You can leave it as an empty object `{}` initially. The workflow will create and update entries like:
+
+```json
+{
+  "2025-11-14": [
+    {"cart":"1A","slot":"07:30 - 08:00","teacher":"Jane Doe","created_at":"2025-11-14T08:12:00Z","issue":123}
+  ]
+}
+```
+
+---
+
+## `.github/workflows/process-booking.yml`
+
+```yaml
+name: Process booking issue
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18
+
+      - name: Install js dependencies
+        run: npm ci || true
+
+      - name: Read issue and try to add booking
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        run: |
+          node -e "
+const fs = require('fs');
+const path = require('path');
+const body = process.env.ISSUE_BODY || '';
+const title = process.env.ISSUE_TITLE || '';
+const issueNumber = process.env.ISSUE_NUMBER;
+
+function parseBody(b){
+  const lines = b.split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+  const out = {};
+  lines.forEach(l=>{
+    const m = l.match(/\*\*(.*?)\*\*:\s*(.*)/);
+    if(m) out[m[1].toLowerCase()] = m[2];
+  });
+  return out;
+}
+
+const parsed = parseBody(body);
+const teacher = parsed['teacher'] || 'Unknown';
+const date = parsed['date'];
+const slot = parsed['slot'];
+const cart = parsed['cart'];
+if(!date || !slot || !cart){
+  console.log('Missing required fields, adding comment to issue');
+  const note = `@issue reporter — could not parse booking details. Please use the booking form.`;
+  // comment via gh cli if available
+  require('child_process').execSync(`gh issue comment ${issueNumber} --body "${note.replace(/\"/g,'\\\"')}"`, {stdio:'inherit'});
+  process.exit(0);
+}
+
+const bookingsPath = path.join(process.cwd(),'data','bookings.json');
+let bookings = {};
+if(fs.existsSync(bookingsPath)) bookings = JSON.parse(fs.readFileSync(bookingsPath,'utf8'));
+if(!bookings[date]) bookings[date] = [];
+
+// conflict checker: disallow same cart + same slot
+const conflict = bookings[date].some(b=> b.cart === cart && b.slot === slot);
+if(conflict){
+  const note = `Booking conflict: ${cart} is already booked for ${date} ${slot}. Please choose another slot or cart.`;
+  require('child_process').execSync(`gh issue comment ${issueNumber} --body "${note.replace(/\"/g,'\\\"')}"`, {stdio:'inherit'});
+  process.exit(0);
+}
+
+// add booking
+const entry = {cart, slot, teacher, created_at: new Date().toISOString(), issue: Number(issueNumber)};
+bookings[date].push(entry);
+fs.writeFileSync(bookingsPath, JSON.stringify(bookings, null, 2));
+
+// commit change
+require('child_process').execSync('git config user.name "github-actions[bot]"');
+require('child_process').execSync('git config user.email "github-actions[bot]@users.noreply.github.com"');
+require('child_process').execSync('git add data/bookings.json');
+require('child_process').execSync(`git commit -m "Add booking ${date} ${slot} ${cart} (issue ${issueNumber})" || true`);
+require('child_process').execSync('git push');
+
+// comment on issue
+const ok = `Booking confirmed: ${cart} for ${date} ${slot} — added to schedule.`;
+require('child_process').execSync(`gh issue comment ${issueNumber} --body "${ok.replace(/\"/g,'\\\"')}"`, {stdio:'inherit'});
+console.log('Done');
+"
+
+```
+
+**Notes about this workflow:**
+
+* It uses the `gh` CLI to post comments. To guarantee `gh` is available, you may need to add an installation step or replace comments with API `curl` calls using `GITHUB_TOKEN`.
+* The workflow uses the `GITHUB_TOKEN` to commit `data/bookings.json` back to the repo.
+* It rejects conflicts (same cart+same slot) and posts a comment on the issue.
+
+---
+
+## (Optional) `.github/workflows/daily-availability.yml`
+
+This workflow can optionally run daily to rebuild/validate `data/bookings.json` structure.
+
+```yaml
+name: Daily availability check
+on:
+  schedule:
+    - cron: '0 0 * * *' # daily UTC midnight
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure data file exists
+        run: |
+          node -e "const fs=require('fs'); if(!fs.existsSync('data/bookings.json')) fs.writeFileSync('data/bookings.json','{}');"
+      - name: Commit if changed
+        run: |
+          git config user.name "github-actions[bot]";
+          git config user.email "github-actions[bot]@users.noreply.github.com";
+          git add data/bookings.json || true;
+          git commit -m "Daily: ensure bookings.json" || true;
+          git push || true;
+```
+
+---
+
+## `README.md` (short)
+
+```markdown
+# School Cart Booking (GitHub)
+
+This repo implements a bookings system that:
+- Shows available 30-min slots (07:30–17:30)
+- Uses GitHub Issues as booking requests
+- Uses GitHub Actions to process requests and update `data/bookings.json`
+
+## Setup
+1. Create a new GitHub repository (public or private).
+2. Copy files from this project into the repo.
+3. Edit `scripts/app.js` and set `OWNER` and `REPO` to your repo values.
+4. Enable GitHub Pages (use `main` branch, root).
+5. Commit and push.
+
+## How it works
+- Teachers open the site (GitHub Pages), fill fields and click *Request booking* — this opens a **prefilled GitHub issue**; they must click Submit.
+- A GitHub Action triggers on issue creation, checks for conflicts, and if OK, adds the booking to `data/bookings.json` and comments on the issue.
+
+## Customization
+- Change operating hours in `scripts/app.js` (variables `startTime` and `endTime`).
+- Change cart ids in `scripts/app.js` (array construction).
+- Add business rules to the workflow script (e.g. limit bookings per teacher per day).
+```
+
+---
+
+# Next steps (what I recommend you do now)
+
+1. Create a new GitHub repo (e.g. `school-cart-booking`).
+2. Copy these files into the repo (or `git init` locally and push).
+3. Edit `scripts/app.js` and replace `OWNER` and `REPO` with your GitHub `owner/repo`.
+4. Commit and push to `main`.
+5. Turn on GitHub Pages (branch `main`, directory `/`).
+6. Optionally test by creating an issue manually with the prescribed format.
+
+---
+
+If you want, I can:
+
+* Generate the full repository as a downloadable ZIP here in the canvas.
+* Replace the workflow `gh`-based comments with `curl`+`GITHUB_TOKEN` (more robust).
+* Add admin UI to approve/deny bookings instead of auto-committing (if you prefer manual approval).
+
+Tell me which of those you want and I will add it into the repo files.
